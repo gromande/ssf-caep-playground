@@ -1,23 +1,14 @@
 import json
 from os import environ as env
 from pathlib import Path
-from urllib.parse import quote_plus, urlencode
-from functools import wraps
 import requests
 
 from dotenv import find_dotenv, load_dotenv
 import jwt
 from jwt import PyJWKClient
 from flask import (
-    Flask,
-    session,
-    redirect,
-    url_for,
     request,
     jsonify,
-    make_response,
-    render_template,
-    flash,
     current_app as app
 )
 
@@ -40,15 +31,14 @@ with open(config_file, "r") as f:
 # Initialize PyJWKClient for SET signature validation
 jwks_client = PyJWKClient(ssf_config["jwks_uri"])
 
-@app.route("/me")
-def me():
-    return "Hello World!"
 
-@app.route("/poll")
-def poll():
-    # Get the 'ack' parameter from query string, default to False
-    ack = request.args.get("ack", "false").lower() == "true"
+def send_poll_request():
+    """
+    Send a polling request to the transmitter to fetch pending security events.
 
+    Returns:
+        dict: The JSON response from the transmitter containing SET tokens.
+    """
     polling_response = requests.post(
         url=stream_config["delivery"]["endpoint_url"],
         json={
@@ -68,59 +58,98 @@ def poll():
             "Authorization": f"Bearer {CAEP_RECEIVER_ACCESS_TOKEN}"
         }
     )
+    return polling_response.json()
 
-    # Decode and validate each SET in the polling response
-    polling_data = polling_response.json()
+
+def decode_sets(polling_data):
+    """
+    Decode and validate each Security Event Token (SET) in the polling response.
+
+    Args:
+        polling_data (dict): The JSON response from the transmitter containing SET tokens.
+
+    Returns:
+        list: A list of decoded SET payloads or error objects for failed validations.
+    """
     decoded_sets = []
 
-    if "sets" in polling_data:
-        for set_token in polling_data["sets"].values():
-            try:
-                # Get the signing key from the JWKS endpoint
-                signing_key = jwks_client.get_signing_key_from_jwt(set_token)
+    if "sets" not in polling_data:
+        return decoded_sets
 
-                # Decode and verify the JWT signature
-                decoded_set = jwt.decode(
-                    set_token,
-                    signing_key.key,
-                    algorithms=["RS256"],
-                    audience=stream_config["aud"]
-                )
-                decoded_sets.append(decoded_set)
-            except jwt.DecodeError as e:
-                # If decoding fails, include error information
-                decoded_sets.append({"error": f"Failed to decode SET: {str(e)}"})
-            except jwt.InvalidSignatureError as e:
-                # If signature validation fails, include error information
-                decoded_sets.append({"error": f"Invalid SET signature: {str(e)}"})
-            except Exception as e:
-                # Catch any other errors (e.g., JWKS fetch errors)
-                decoded_sets.append({"error": f"Error validating SET: {str(e)}"})
+    for set_token in polling_data["sets"].values():
+        try:
+            # Get the signing key from the JWKS endpoint
+            signing_key = jwks_client.get_signing_key_from_jwt(set_token)
 
-    # If ack is True and we have jtis, acknowledge the received SETs
-    # Grab the jtis that we want to acknowledge from the response json in "events"
-    jtis_to_ack = list(polling_data["sets"].keys())
-    if ack and jtis_to_ack:
-        print(jtis_to_ack)
-        response = requests.post(
-            url=stream_config["delivery"]["endpoint_url"],
-            json={
-                # An optional array of strings whose values are the jti values of successfully
-                # received events that are being acknowledged. Once an event has been acknowledged,
-                # the transmitter is released from any obligation to retain the event.
-                "ack": jtis_to_ack,
-                # The acknowledgement payload doubles in purpose as the subsequent
-                # request payload. In this example, we’d like to “disconnect” from the event stream
-                # at this point, so we set this value to 0, meaning 0 events will be returned.
-                # If we wanted to continue receiving events, we could set this to a non-zero value.
-                "maxEvents": 0,
-                "returnImmediately": True,
-            },
-            headers={
-                "Authorization": f"Bearer {CAEP_RECEIVER_ACCESS_TOKEN}"
-            }
-        )
-        print(response.json())
+            # Decode and verify the JWT signature
+            decoded_set = jwt.decode(
+                set_token,
+                signing_key.key,
+                algorithms=["RS256"],
+                audience=stream_config["aud"]
+            )
+            decoded_sets.append(decoded_set)
+        except jwt.DecodeError as e:
+            # If decoding fails, include error information
+            decoded_sets.append({"error": f"Failed to decode SET: {str(e)}"})
+        except jwt.InvalidSignatureError as e:
+            # If signature validation fails, include error information
+            decoded_sets.append({"error": f"Invalid SET signature: {str(e)}"})
+        except Exception as e:
+            # Catch any other errors (e.g., JWKS fetch errors)
+            decoded_sets.append({"error": f"Error validating SET: {str(e)}"})
+
+    return decoded_sets
+
+
+def send_poll_request_with_ack(jtis_to_ack):
+    """
+    Send a polling request with acknowledgment of received SETs.
+
+    Args:
+        jtis_to_ack (list): List of JWT IDs (jtis) to acknowledge.
+    """
+    requests.post(
+        url=stream_config["delivery"]["endpoint_url"],
+        json={
+            # An optional array of strings whose values are the jti values of successfully
+            # received events that are being acknowledged. Once an event has been acknowledged,
+            # the transmitter is released from any obligation to retain the event.
+            "ack": jtis_to_ack,
+            # The acknowledgement payload doubles in purpose as the subsequent
+            # request payload. In this example, we'd like to "disconnect" from the event stream
+            # at this point, so we set this value to 0, meaning 0 events will be returned.
+            # If we wanted to continue receiving events, we could set this to a non-zero value.
+            "maxEvents": 0,
+            "returnImmediately": True,
+        },
+        headers={
+            "Authorization": f"Bearer {CAEP_RECEIVER_ACCESS_TOKEN}"
+        }
+    )
+
+
+@app.route("/me")
+def me():
+    return "Hello World!"
+
+
+@app.route("/poll")
+def poll():
+    # Get the 'ack' parameter from query string, default to False
+    ack = request.args.get("ack", "false").lower() == "true"
+
+    # Fetch events from the transmitter
+    polling_data = send_poll_request()
+
+    # Decode and validate each SET
+    decoded_sets = decode_sets(polling_data)
+
+    # If ack is True and we have events, acknowledge them
+    if ack and "sets" in polling_data:
+        jtis_to_ack = list(polling_data["sets"].keys())
+        if jtis_to_ack:
+            send_poll_request_with_ack(jtis_to_ack)
 
     return jsonify({"sets": decoded_sets})
 
