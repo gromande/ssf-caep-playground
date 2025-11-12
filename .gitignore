@@ -2,3 +2,5 @@
 .claude
 .env
 __pycache__/
+stream_config.json
+CLAUDE.md
